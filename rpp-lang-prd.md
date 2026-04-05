@@ -1,22 +1,42 @@
-# Product Requirements Document (PRD): RPP Programming Language (Final, Implementation-Ready)
+# Product Requirements Document (PRD): RPP — Reproducible Polyglot Pipelines
 
-**Version:** 1.1 (final consolidated)  
-**Date:** 2026-04-04  
+**Version:** 1.2 (two-phase restructure)  
+**Date:** 2026-04-05  
 **Status:** Implementation-ready baseline  
-**Primary objective:** Build a new typed, pipeline-capable programming language + tooling ecosystem for scientific/data work that interoperates with R and Python, integrates with Quarto/Jupyter/Typst, and ships with VSCode + Neovim support from day one.
+**Primary objective:** Deliver reproducible, typed, polyglot data pipelines in two phases: (1) a Python package (`kedro-r`) that validates the R↔Python interop model using Kedro + Narwhals; (2) a compiled DSL (`rpp`) that formalizes that model as a first-class language with Polars, a full LSP, and editor tooling.
+
+> **Two-phase strategy:**
+> - **Phase 1 — kedro-r** (ship first): Python package. R nodes as Kedro pipeline nodes. Narwhals for dataframe manipulation. Arrow/Parquet ABI. Schema contracts via Kedro catalog. VSCode R + Python LSPs handle in-editor type checking natively.
+> - **Phase 2 — RPP DSL** (after validation): Rust-compiled language. All Phase 1 interop assumptions encoded in the type system. Polars as native engine. Full LSP (`rppd`), VSCode extension, Neovim plugin, Quarto/Jupyter/Typst integration.
+>
+> Sections 1–5 cover both phases. Sections 6–15 specify Phase 2 (the DSL).
 
 ---
 
 ## 1. Executive Summary
 
-**RPP** is a compiled, strongly typed, expression-oriented programming language designed for **data analysis, scientific computing, econometrics, and ML prototyping**. RPP is implemented in **Rust**, uses **Polars** as its native dataframe engine, and standardizes **Arrow/Parquet + metadata** as the canonical interchange and caching format.
+### 1.1 Phase 1 — kedro-r (Python Package)
 
-RPP’s core differentiator is enabling **pipeline-driven, reproducible computation** while retaining access to the **R econometrics + tidyverse ecosystem** and the **Python ML/AI ecosystem**. RPP achieves this via typed, schema-checked **subprocess interop** (v1), not fragile “stringly-typed” glue.
+**kedro-r** is a Python package that integrates R as first-class nodes in **Kedro** pipelines. It validates the core RPP hypothesis — typed, schema-checked R↔Python interop via Arrow/Parquet — without requiring a custom compiler.
+
+Key design:
+- **`KedroRNode`**: executes `.R` scripts as Kedro nodes via subprocess; bidirectional Arrow IPC
+- **Narwhals**: dataframe-agnostic manipulation layer; works with Polars, pandas, and Arrow backends
+- **Schema contracts**: catalog entries declare input/output schemas; runner validates at every node boundary; mismatch = hard error
+- **Kedro-viz**: DAG visualization out of the box; no custom work needed
+- **VSCode experience**: R files use the R LSP (formula syntax, `lm()` completion, `tidyverse` hints); Python orchestration uses Pylance; no custom extension required in Phase 1
+- **Environment**: `renv` for R deps; `uv`/`pip` for Python; declared in `pyproject.toml`
+
+### 1.2 Phase 2 — RPP DSL (Compiled Language)
+
+**RPP** is a compiled, strongly typed, expression-oriented programming language designed for **data analysis, scientific computing, econometrics, and ML prototyping**. RPP is implemented in **Rust**, uses **Polars** as its native dataframe engine, and standardizes **Arrow/Parquet + metadata** as the canonical interchange and caching format. It formalizes every interop pattern validated in Phase 1 into the type system.
 
 RPP is a full product, not a DSL:
 - Entry point: `fn main() -> Result[Unit]`
 - Types: Rust-like `struct`, plus anonymous **structural row types** for derived dataframes
-- Transform syntax: tidyverse-like verbs with `|>`
+- Transform syntax: tidyverse-like verbs with `|>` and `?|>` (recovery pipe)
+- Strictly functional: immutable bindings; `:=` for rebind; `rm()` for removal
+- `intent {}` blocks: 13-field reproducibility metadata at file scope
 - Tooling: package manager, lockfile, formatter, LSP (`rppd`), VSCode extension, Neovim plugin
 - Scientific integration: Quarto engine/shim, Jupyter kernel, Typst outputs
 - Plotting: backend-agnostic **PlotIR** with defaults:
@@ -50,19 +70,53 @@ RPP provides:
 
 ## 3. Goals and Non-Goals
 
-### 3.1 Goals (MUST)
+### 3.1 Phase 1 Goals — kedro-r (MUST ship first)
+
+1. **R nodes in Kedro pipelines**
+   - `KedroRNode` executes `.R` scripts as Kedro nodes via subprocess
+   - bidirectional Arrow IPC; R `arrow` package on both sides
+   - R errors surface as structured Python exceptions with stderr included
+
+2. **Schema contracts**
+   - Kedro catalog entries declare input/output schemas
+   - Narwhals `Schema` annotations enforce types at node boundaries
+   - mismatch = hard error at pipeline run time, not silent coercion
+
+3. **Narwhals as the manipulation layer**
+   - dataframe-agnostic; supports Polars, pandas, Arrow backends
+   - enables type-annotated transformations in Python orchestration code
+
+4. **Reproducible environments**
+   - `renv` lockfile for R dependencies
+   - `uv`/`pip` + `pyproject.toml` for Python dependencies
+   - `kedro run` works end-to-end; no extra commands for the happy path
+
+5. **Kedro-viz DAG visibility**
+   - R nodes appear as first-class nodes in kedro-viz
+   - no custom visualization work required
+
+6. **VSCode developer experience**
+   - R LSP handles `.R` node files (formula syntax, tidyverse completion)
+   - Pylance handles `.py` orchestration files
+   - no custom extension required in Phase 1
+
+7. **Cross-platform**
+   - Windows-friendly; standard Python packaging (no Nix requirement)
+   - `pip install kedro-r` as the install path
+
+### 3.2 Phase 2 Goals — RPP DSL (after Phase 1 validation)
+
 1. **Real language ergonomics**
    - `struct`, `type`, `fn`, `fn main()`
-   - expression-oriented blocks
-   - block-delimited syntax (not indentation sensitive)
+   - expression-oriented blocks; block-delimited syntax (not indentation sensitive)
 
 2. **Strong typing**
    - exact schema typing for `DataFrame[T]` (Option A exactness)
    - anonymous structural row types for transform outputs
-   - optional type aliasing for readability
+   - `Formula[R, P]` type for statistical formulas; type-checked against `DataFrame[T]` at compile time
 
 3. **Pipeline capability without “shell glue”**
-   - tidyverse-like verbs + `|>` pipe operator
+   - tidyverse-like verbs + `|>` pipe; `?|>` recovery pipe
    - `pipeline {}` provides a compilation boundary for DAG + caching
    - `main` is the default beginner entrypoint
 
@@ -71,8 +125,8 @@ RPP provides:
    - transforms compile to Polars expressions/plans
 
 5. **Interop**
-   - v1 interop with R and Python via subprocess
-   - Arrow/Parquet + metadata ABI
+   - R/Python via `r {}`, `python {}`, `shell {}` inline node syntax
+   - Arrow/Parquet + metadata ABI (same model as Phase 1)
    - strict schema validation at boundaries
 
 6. **Scientific workflow integration**
@@ -81,22 +135,21 @@ RPP provides:
    - Typst integration via deterministic artifact generation
 
 7. **Tooling from the beginning**
-   - `rpp` CLI with fmt/check/run/build
+   - `rpp` CLI with fmt/check/run/build/inspect
    - package manager + lockfile
-   - `rppd` LSP daemon
-   - VSCode extension
-   - Neovim plugin
+   - `rppd` LSP daemon; VSCode extension; Neovim plugin
 
 8. **Cross-platform**
    - Windows-friendly, no Nix requirement
    - prebuilt binaries preferred
 
-### 3.2 Non-Goals (initial releases)
-- in-process R/Python embedding (future optimization)
+### 3.3 Non-Goals (both phases)
+- in-process R/Python embedding (subprocess model is v1; in-process is a future optimization)
 - distributed compute cluster runtime
 - full plotting engine/grammar-of-graphics (RPP standardizes an IR; renderers do the heavy lifting)
 - replacing R/Python libraries or ecosystems
 - building a notebook UI (kernel only)
+- Kedro as a runtime dependency of Phase 2 DSL (Phase 1 validates the model; Phase 2 owns the runtime)
 
 ---
 
@@ -110,27 +163,81 @@ RPP provides:
 
 ## 5. Product Overview (Components)
 
-### 5.1 Artifacts and files
+### 5.1 Phase 1 — kedro-r Package
+
+#### 5.1.1 Python package: `kedro-r`
+- `pip install kedro-r`; depends on `kedro`, `narwhals`, `pyarrow`
+- `KedroRNode(script, inputs, outputs, schema_in, schema_out)` — Kedro node wrapper
+- `KedroRDataset` — Kedro dataset that reads/writes Arrow/Parquet with schema validation
+- `NarwhalsTransform` — dataframe-agnostic transform utilities (wraps Narwhals)
+- `SchemaContract` — validates input/output schemas at node boundary
+
+#### 5.1.2 R companion package: `rpp.bridge`
+- `renv`-compatible; declares Arrow dependency
+- Reads Arrow IPC from stdin; writes Arrow IPC to stdout
+- `rpp_read_input()` / `rpp_write_output()` helpers for R node scripts
+- Structured error output to stderr (JSON format; picked up by `KedroRNode`)
+
+#### 5.1.3 Project layout
+```
+my_project/
+├── pyproject.toml          # Python deps (kedro-r, narwhals, pyarrow)
+├── renv.lock               # R deps (arrow, rpp.bridge, tidyverse, fixest, ...)
+├── conf/base/catalog.yml   # Dataset catalog with schema contracts
+├── src/
+│   ├── pipelines/
+│   │   └── analysis/
+│   │       ├── pipeline.py         # Kedro pipeline definition (Python)
+│   │       ├── nodes.py            # Python nodes (Narwhals transforms)
+│   │       └── r_nodes/
+│   │           ├── fit_model.R     # R node script
+│   │           └── diagnostics.R   # R node script
+│   └── settings.py
+└── kedro-viz               # DAG visualization (built-in)
+```
+
+#### 5.1.4 VSCode setup (no custom extension)
+- Install: R extension (REditorSupport) + Pylance
+- `.R` node files: R LSP provides formula syntax (`y ~ x + z`), `lm()`/`glm()` completion, tidyverse hints
+- `.py` orchestration files: Pylance provides type checking, Narwhals type stubs
+- Schema mismatch surfaces at `kedro run` time; runtime validation bridges the cross-language gap
+
+### 5.2 Phase 2 — RPP DSL Artifacts and Files
 - Source code: `src/**/*.rpp` (code only)
 - Manifest: `rpp.toml`
 - Lockfile: `rpp.lock`
 - Cache: `.rpp/cache/**` (Parquet + metadata)
 
-### 5.2 Binaries
-- `rpp` — CLI tool (package, build, run)
+### 5.3 Phase 2 — Binaries
+- `rpp` — CLI tool (package, build, run, inspect)
 - `rppd` — LSP server
 - `rpp-kernel` — Jupyter kernel (MVP implementation)
 - Interop runners:
   - Python: `rpp_bridge_py` (module invoked as subprocess)
-  - R: `rpp_bridge_r` (script/package invoked as subprocess)
+  - R: `rpp_bridge_r` (script/package invoked as subprocess; builds on `rpp.bridge` from Phase 1)
 
-### 5.3 Editor integrations
+### 5.4 Phase 2 — Editor Integrations
 - VSCode extension: `rpp-lang`
 - Neovim plugin: `rpp.nvim`
 
 ---
 
-## 6. Language Requirements
+## 5.5 Phase 1 — Acceptance Criteria (kedro-r)
+
+The following must pass before Phase 2 begins:
+
+1. **End-to-end pipeline**: a Kedro pipeline with at least one R node and one Python node runs to completion via `kedro run` on Windows, macOS, and Linux.
+2. **Arrow round-trip**: a `DataFrame` produced in R (via `arrow::write_feather`) is read in Python (via `pyarrow`) with no column type loss; and vice versa.
+3. **Schema enforcement**: a catalog entry with a declared schema rejects a node that returns a mismatched type at run time (hard error, not silent coercion).
+4. **Narwhals transform**: a Narwhals-annotated transform runs identically against Polars and pandas backends with the same result.
+5. **Kedro-viz**: the pipeline DAG (including R nodes) renders correctly in kedro-viz.
+6. **R environment isolation**: `renv::restore()` reproduces the R environment deterministically from `renv.lock`.
+7. **Error surfacing**: an R script that raises an error produces a structured Python exception with the R stderr captured.
+8. **VSCode experience**: opening a `.R` node file in VSCode shows formula completion and tidyverse hints via the R LSP without any custom extension.
+
+---
+
+## 6. Language Requirements *(Phase 2 — RPP DSL)*
 
 ### 6.1 Syntax (MUST)
 - Block-delimited: `{ ... }`
