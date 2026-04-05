@@ -162,7 +162,13 @@ RPP provides:
 - Derived transforms produce anonymous structural row types by default; users may alias them.
 
 ### 6.5 Pipe and verbs (MUST)
-- Pipe operator: `|>`
+- Pipe operator: `|>` — short-circuits on `Err(e)`: if the left side evaluates to an error, the right side is never called and the error propagates.
+- Recovery pipe: `?|>` — forwards all values including errors to the next function; used for error recovery:
+  ```
+  let result = risky_compute()
+    ?|> |x| if is_error(x) { default_value } else { x }
+    |> transform();
+  ```
 - Verbs (MVP):
   - `filter(predicate)`
   - `select(cols...)`
@@ -187,6 +193,105 @@ RPP provides:
 Within verb arguments, bare identifiers resolve to dataframe columns based on `DataFrame[T]`.
 - Unknown column: compile error
 - Type mismatch in expressions: compile error where possible
+- Supported: arithmetic (`age * 2 + 1`), function calls (`log(wage)`), `if_else(pred, a, b)`
+- User-defined functions are callable inside verb expressions
+
+### 6.9 Control flow (MUST)
+- `if`/`else`: Rust-style, parentheses optional
+  ```
+  if age > 18 { ... } else { ... }
+  if (cond) { ... }   // parens optional
+  ```
+- `match`: Rust-exact syntax
+  ```
+  match result {
+    Ok(v)  => v,
+    Err(e) => default,
+  }
+  ```
+- No imperative loops — iteration via free functions composed with `|>`:
+  - `map(list, |x| expr)`
+  - `filter(list, |x| predicate)`
+  - `fold(list, init, |acc, x| expr)`
+  - These work on `List[T]` and `DataFrame[T]` alike
+
+### 6.10 Error handling (MUST)
+- Error type: `Result[T, E]` — `E` is a user-defined `enum` or the standard `rpp::Error`
+- `?` propagation operator: unwraps `Ok(v)` or early-returns `Err(e)` from the enclosing function
+- Standard `rpp::Error` enum covers:
+  - `SchemaError { expected: String, got: String }`
+  - `TypeError { message: String }`
+  - `ParseError { message: String }`
+  - `PythonError { traceback: String }`
+  - `RError { message: String }`
+  - `IoError { path: String, message: String }`
+- User-defined error enums are first-class and pattern-matchable via `match`
+
+### 6.11 Collections (MUST)
+- `List[T]`: homogeneous variable-length collection
+  - Literal syntax: `[a, b, c]`
+  - Distinct from `DataFrame[T]` (no column schema, no column names)
+- Tuples: heterogeneous fixed-length — `(A, B, C)` types, `(a, b, c)` literals
+- No `impl` blocks: all operations are free functions composed via `|>`
+  - `map(list, |x| expr)` — not `list.map(|x| expr)`
+
+### 6.12 Strictly functional semantics (MUST)
+- All bindings are **immutable** by default; no `mut`, no in-place mutation.
+- Data transformation always produces new values — verbs return new frames, not modified originals.
+- `mutate!()` creates a new derived frame with the column overwritten; does not mutate in place.
+- No hidden side effects inside pure `fn` — functions with IO must be typed accordingly or placed at pipeline boundaries.
+- This functional constraint makes the DAG deterministic and enables safe caching.
+
+### 6.13 Module system (MUST)
+- Import path syntax: `use rpp::io::csv`
+- Visibility: `pub` keyword, Rust-like — items are private by default
+  - `pub` applies to `fn`, `struct`, `enum`, `type`, `pipeline`
+- Entry points:
+  - Executable: `main.rpp` (contains `fn main() -> Result[Unit, E]`)
+  - Library: `lib.rpp` (declares public API via `pub` items)
+- Packages expose only `pub` items; `lib.rpp` is the root of the public API
+
+### 6.14 `intent {}` blocks (MUST)
+- `intent {}` is a first-class expression: structured metadata embedded in analysis code.
+- Purpose: make implicit assumptions explicit for reproducibility, human readers, and LLM collaboration (inspired by T lang's `intent` blocks, adapted for RPP's static-typed context).
+- All fields are optional; values are arbitrary RPP expressions (strings, lists, records).
+  ```
+  let analysis_intent = intent {
+    description: "Customer churn model for Q4 2024",
+    goal: "Segment customers into churn-risk tiers for marketing",
+    data_source: "customers.parquet from CRM export 2024-12-31",
+    required_columns: ["customer_id", "total_spend", "purchase_count"],
+    assumptions: [
+      "Churn defined as no purchase in 90 days",
+      "Test accounts excluded (account_type != 'test')"
+    ],
+    constraints: [
+      "Minimum 50 customers per segment",
+      "total_spend > 0"
+    ],
+    outputs: ["customer_segments.parquet"],
+    author: "analytics-team",
+    version: "1.0",
+  };
+  ```
+- Fields accessible via `intent_get(analysis_intent, "description")` → `String`.
+- `intent {}` values are captured in the compiled artifact and included in `explain_json()` output.
+- Kept in the DAG audit trail; changes to `intent` fields do not invalidate cached node hashes (they are metadata, not computation inputs).
+
+### 6.15 Introspection: `explain()` and `inspect()` (MUST)
+- `explain(value) -> String` — human-readable summary of any value:
+  - `DataFrame[T]`: schema, row count, column types, first 5 rows
+  - `LazyFrame[T]`: unresolved plan description
+  - `Pipeline`: node list, types, dependency edges
+  - `Model[T]`: model family, formula, coefficients, fit statistics
+  - Any scalar/collection: type and content summary
+- `explain_json(value) -> String` — JSON-serializable representation (for Jupyter rich display, LLM consumption, external tooling).
+- `inspect_pipeline(p) -> PipelineInfo` — structured inspection record:
+  - Node list with names, types, serializers, hashes
+  - Dependency edges (DAG)
+  - Build status (cached / needs rebuild)
+- `pipeline_dot(p) -> String` — emit a Graphviz `.dot` representation of the pipeline DAG.
+- These are free functions in `rpp::inspect`; available in REPL and scripts.
 
 ---
 
@@ -209,11 +314,29 @@ Node hash includes:
 - schema hash
 - `env.lock_hash` (global lock hash)
 
-### 7.3 Pipeline compilation boundary (MUST)
+### 7.3 Pipeline compilation boundary and DAG provenance (MUST)
 - `pipeline {}` blocks compile to a DAG where:
   - pure transforms are cacheable
   - IO is explicit (source/sink nodes)
 - Normal `fn` may do IO freely (language is general-purpose), but pipeline compilation requires purity constraints.
+- **Node-level metadata**: each named binding inside `pipeline {}` is a DAG node with:
+  - `name`: binding identifier
+  - `command_hash`: deterministic hash of the node expression
+  - `serializer`: optional, e.g. `serialize::parquet`, `serialize::pmml`, `serialize::onnx` (see §7.8)
+  - `runtime`: native RPP, `r`, or `python` (for interop nodes)
+  - `deps`: list of node names this node depends on
+- **DAG artifact**: `rpp build` emits `_pipeline/dag.json` (nodes, edges, hashes) and a build log.
+- **DAG-aware operations** (free functions on `Pipeline` values):
+  - `upstream_of(p, "node")` → sub-pipeline of all transitive dependencies of `node`
+  - `downstream_of(p, "node")` → sub-pipeline of all nodes that depend on `node`
+  - `subgraph(p, "node")` → full connected component (ancestors + node + descendants)
+  - `swap(p, "node", new_node)` → replace a node's implementation, preserve edges
+  - `prune(p, "node")` → remove node and all nodes that depend on it
+  - `pipeline_nodes(p)` → `List[String]` of node names
+  - `pipeline_deps(p)` → `List[(String, String)]` of dependency edges
+  - `pipeline_to_frame(p)` → `DataFrame` with one row per node (name, hash, status, runtime)
+  - `pipeline_dot(p)` → Graphviz `.dot` string for external rendering
+- **Build log**: each `rpp run` with a `pipeline {}` writes `_pipeline/build_log_{timestamp}_{hash}.json`; enables time-travel inspection of prior runs.
 
 ### 7.4 Interop model (MUST for v1)
 - R/Python stages execute via subprocess.
@@ -228,6 +351,68 @@ Node hash includes:
   - manager: `renv`
   - dependencies pinned in lockfile
 - Windows-first: avoid Nix; prefer prebuilt binaries; predictable env directories.
+- v1: user must have Python and R installed on their machine
+- Future: `rpp init` bootstraps Python and R automatically (not v1)
+
+### 7.6 Data sources and sinks (MUST for v1)
+- Sources: `source::csv`, `source::parquet`, `source::json`, `source::duckdb`
+- Sinks: `sink::csv`, `sink::parquet`, `sink::json`
+  - `sink::image` and `sink::html` remain plot-specific (see §10)
+- Schema: **infer + annotate** — type annotation on the binding declares the expected schema:
+  ```
+  let df: DataFrame[{name: String, age: i64}] = source::csv("data.csv");
+  ```
+  Schema mismatch at read time: hard error with schema diff output.
+- `source::`/`sink::` are valid in any `fn` or `pipeline {}` context.
+- Inside `pipeline {}`: IO nodes are tracked in the DAG and participate in caching.
+
+### 7.7 Model interchange: PMML and ONNX (MUST)
+Inspired by T lang's model serialization registry. RPP standardizes two interchange formats for trained models at subprocess boundaries and `pipeline {}` nodes.
+
+#### PMML (classical models)
+- Supported families: linear regression, logistic regression, decision trees, random forests, gradient boosting (XGBoost, LightGBM).
+- R export: `r2pmml` / `pmml` package; Python export: `sklearn2pmml`, `lightgbm-pmml`.
+- RPP evaluates PMML natively (Rust PMML evaluator) for scoring — no R/Python runtime needed at predict time.
+- Usage in pipeline node: annotate with `serialize::pmml`
+  ```
+  pipeline MyModel {
+    data   = source::parquet("train.parquet");
+    model  = r { lm(wage ~ age + education, data = data) } serialize::pmml;
+    scored = predict(model, data);   // native PMML evaluation in RPP
+  }
+  ```
+
+#### ONNX (ML models)
+- Supported via ONNX Runtime (Rust binding: `ort` crate).
+- Python export: `skl2onnx`, `torch.onnx`, `tf2onnx`; R export: `onnx` package.
+- Usage in pipeline node: annotate with `serialize::onnx`
+  ```
+  pipeline PyModel {
+    data  = source::parquet("features.parquet");
+    model = python { clf = LogisticRegression().fit(X, y); clf } serialize::onnx;
+    preds = predict(model, data);   // native ONNX Runtime inference
+  }
+  ```
+
+#### Serializer registry
+- Serializers are registered as `serialize::<name>` — extensible for future formats.
+- Built-in: `serialize::parquet`, `serialize::arrow`, `serialize::json`, `serialize::pmml`, `serialize::onnx`, `serialize::csv`.
+- Custom serializers can be registered in `rpp.toml` as packages.
+- Serializer annotation on a pipeline node determines how the artifact is written to `_pipeline/` and read back by dependent nodes.
+
+### 7.8 Lazy/eager frames (MUST)
+- `source::*` returns `LazyFrame[T]` by default.
+- `collect(lazy_frame)` materializes to `DataFrame[T]`.
+- Type system enforces the distinction — verbs (`filter`, `mutate`, etc.) work on both;
+  `summarize` and aggregation verbs require the chain to end in `collect()`.
+- Users decide when to materialize; the compiler does not auto-insert `collect()`.
+- Example:
+  ```
+  let lazy: LazyFrame[PersonRow] = source::parquet("data.parquet");
+  let result: DataFrame[PersonRow] = lazy
+    |> filter(age > 18)
+    |> collect();
+  ```
 
 ---
 
@@ -243,6 +428,8 @@ Node hash includes:
 - `rpp add py ...`
 - `rpp add r ...`
 - `rpp lock`
+- `rpp repl`
+- `rpp inspect <pipeline>` → render pipeline DAG (text table by default; `--dot` for Graphviz output)
 
 ### 8.2 Formatter (MUST)
 - Deterministic and stable formatting
@@ -302,6 +489,17 @@ require("rpp").setup({
   format_on_save = true,
 })
 ```
+
+### 8.6 REPL (MUST in initial release)
+- `rpp repl`: interactive REPL for users
+- Supports all language constructs (expressions, `let`, `fn`, `pipeline`, `match`, etc.)
+- Rich output:
+  - `DataFrame[T]` displays as a formatted table with schema header
+  - `LazyFrame[T]` shows plan summary (not materialized until `collect()`)
+  - Plots render inline where the terminal supports it; otherwise write to file
+- Jupyter kernel wraps the REPL via `rpp repl --json-protocol` (see §9.2)
+- REPL respects `rpp.lock` and bootstraps envs on first use (same behaviour as kernel)
+- State persists across lines within a session (`let` bindings accumulate)
 
 ---
 
@@ -519,32 +717,42 @@ Caches and build artifacts embed `env.lock_hash`.
 ```ebnf
 file            = { item } ;
 
-item            = struct_decl | type_alias_decl | fn_decl | pipeline_decl
+item            = struct_decl | enum_decl | type_alias_decl | fn_decl | pipeline_decl
                 | use_decl | stmt ;
 
 use_decl        = "use" path ";" ;
 path            = ident { ("::" | ".") ident } ;
 
-struct_decl     = "struct" ident "{" { field_decl } "}" ;
+struct_decl     = [ "pub" ] "struct" ident "{" { field_decl } "}" ;
 field_decl      = ident ":" type ";" ;
 
-type_alias_decl = "type" ident "=" row_type ";" ;
+enum_decl       = [ "pub" ] "enum" ident "{" { enum_variant } "}" ;
+enum_variant    = ident [ "(" [ enum_fields ] ")" ] "," ;
+enum_fields     = enum_field { "," enum_field } ;
+enum_field      = [ ident ":" ] type ;
+
+type_alias_decl = [ "pub" ] "type" ident "=" row_type ";" ;
 row_type        = "{" [ row_field { "," row_field } ] "}" ;
 row_field       = ident ":" type ;
 
-fn_decl         = "fn" ident "(" [ params ] ")" [ "->" type ] block ;
-pipeline_decl   = "pipeline" ident "(" [ params ] ")" "->" type block ;
+fn_decl         = [ "pub" ] "fn" ident "(" [ params ] ")" [ "->" type ] block ;
+pipeline_decl   = [ "pub" ] "pipeline" ident "(" [ params ] ")" "->" type block ;
 
 params          = param { "," param } ;
 param           = ident ":" type ;
 
-type            = basic_type | ident | row_type
-                | "DataFrame" "[" type "]"
-                | "Model" "[" type "]"
-                | "Plot" "[" type "]"
-                | "Result" "[" type "]" ;
+type            = basic_type | ident | row_type | tuple_type
+                | "DataFrame"   "[" type "]"
+                | "LazyFrame"   "[" type "]"
+                | "List"        "[" type "]"
+                | "Model"       "[" type "]"
+                | "Plot"        "[" type "]"
+                | "Result"      "[" type "," type "]"
+                | "Option"      "[" type "]" ;
 
 basic_type      = "bool" | "i32" | "i64" | "u64" | "f64" | "String" | "Unit" ;
+
+tuple_type      = "(" type { "," type } ")" ;
 
 block           = "{" { stmt } [ expr ] "}" ;
 
@@ -554,7 +762,9 @@ return_stmt     = "return" [ expr ] ";" ;
 expr_stmt       = expr ";" ;
 
 expr            = pipe_expr ;
-pipe_expr       = logic_or_expr { "|>" call_expr } ;
+pipe_expr       = try_expr { pipe_op call_expr } ;
+pipe_op         = "|>" | "?|>" ;
+try_expr        = logic_or_expr [ "?" ] ;
 
 call_expr       = (ident | path) "(" [ args ] ")" ;
 
@@ -569,7 +779,27 @@ add_expr        = mul_expr { ("+" | "-") mul_expr } ;
 mul_expr        = unary_expr { ("*" | "/") unary_expr } ;
 unary_expr      = [ "!" | "-" ] primary_expr ;
 
-primary_expr    = literal | ident | path | "(" expr ")" | block ;
+primary_expr    = literal | ident | path | "(" expr ")"
+                | block | if_expr | match_expr | closure_expr | list_expr | tuple_expr
+                | intent_expr ;
+
+intent_expr     = "intent" "{" { ident ":" expr "," } "}" ;
+
+if_expr         = "if" [ "(" ] expr [ ")" ] block [ "else" ( block | if_expr ) ] ;
+
+match_expr      = "match" expr "{" { match_arm } "}" ;
+match_arm       = pattern "=>" ( expr | block ) "," ;
+pattern         = "_" | literal | ident | path "(" [ pattern_fields ] ")"
+                | "Ok" "(" pattern ")" | "Err" "(" pattern ")" ;
+pattern_fields  = pattern { "," pattern } ;
+
+closure_expr    = "|" [ closure_params ] "|" expr ;
+closure_params  = closure_param { "," closure_param } ;
+closure_param   = ident [ ":" type ] ;
+
+list_expr       = "[" [ expr { "," expr } ] "]" ;
+tuple_expr      = "(" expr "," expr { "," expr } ")" ;
+
 literal         = number | string | "true" | "false" ;
 ```
 
@@ -644,28 +874,52 @@ default_format = "html"
 
 ### Language + typing
 - `DataFrame[T]` enforces exact schemas.
+- `LazyFrame[T]` and `DataFrame[T]` are distinct types; `collect()` required to materialize.
 - Derived transforms produce anonymous structural row types.
 - `type Alias = {...}` supported and usable in annotations.
 - `mutate()` overwrites rejected; `mutate!()` required.
-- join collisions require explicit `suffix=(...)`.
+- Join collisions require explicit `suffix=(...)`.
+- `if`/`else` (optional parens), `match` (Rust-exact), closures (`|x| expr`) parse and type-check.
+- `enum` declarations parse and are usable in `match` arms.
+- `Result[T, E]` and `?` operator work end-to-end; errors propagate correctly.
+- `?|>` recovery pipe forwards errors to recovery functions; `|>` short-circuits on `Err`.
+- `List[T]` with `[a, b, c]` literal parses and type-checks.
+- No `impl` blocks — all operations are free functions.
+- All bindings are immutable; no in-place mutation.
+- Module system: `pub` visibility, `lib.rpp` entry point, `use rpp::io::csv` paths resolve.
+- `intent {}` blocks parse, evaluate to inspectable values; `intent_get(v, "field")` returns field value.
+- `explain(value)` returns human-readable summary for DataFrame, LazyFrame, Pipeline, Model.
+- `explain_json(value)` returns JSON-serializable representation.
 
 ### Runtime + reproducibility
 - Parquet+metadata caching works deterministically.
-- node hashes include `env.lock_hash`.
-- pipeline DAG compilation works and respects purity constraints.
+- Node hashes include `env.lock_hash`.
+- `pipeline {}` DAG compilation works and respects caching/IO tracking.
+- Pipeline DAG emits `_pipeline/dag.json` and a timestamped build log.
+- `upstream_of`, `downstream_of`, `subgraph`, `swap`, `prune`, `pipeline_dot` work on `Pipeline` values.
+- `source::csv/parquet/json/duckdb` read data with schema validation on annotated bindings.
+- `sink::csv/parquet/json` write data correctly.
+- Schema mismatch at source: hard error with schema diff.
+- PMML serializer: RPP evaluates classical models (lm, glm, trees, forests, boosted) natively.
+- ONNX serializer: RPP scores ONNX models via `ort` (ONNX Runtime Rust binding).
+- Serializer registry is extensible; `serialize::pmml`, `serialize::onnx`, `serialize::parquet` built-in.
 
 ### Interop
 - Python/R subprocess stages exchange Parquet+metadata.
-- schema mismatches are hard errors with schema diffs.
+- Schema mismatches are hard errors with schema diffs.
+- `rpp::Error` variants `PythonError` and `RError` carry traceback/message from subprocess.
+- PMML/ONNX models trained in R or Python are loaded and scored natively in RPP.
 
 ### Tooling
-- `rpp fmt/check/run/build` exist and work.
+- `rpp fmt/check/run/build/repl/inspect` exist and work.
+- `rpp inspect <pipeline>` renders DAG as text table; `--dot` emits Graphviz format.
+- `rpp repl` is interactive; state persists across lines within a session.
 - `rppd` provides required LSP features.
 - VSCode and Neovim integrations ship in initial release.
 
 ### Scientific integrations
 - Quarto engine/shim runs `rpp` chunks, captures tables/figures.
-- Jupyter kernel executes RPP cells with rich MIME outputs.
+- Jupyter kernel executes RPP cells with rich MIME outputs via `rpp repl --json-protocol`.
 - Typst workflows can include deterministic artifacts.
 
 ### Plotting
