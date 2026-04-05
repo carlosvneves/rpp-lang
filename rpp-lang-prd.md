@@ -148,10 +148,14 @@ RPP provides:
 ### 6.3 Types (MUST)
 - Primitive: `bool, i32, i64, u64, f64, String, Unit`
 - Core generics:
-  - `Result[T]`
+  - `Result[T, E]`
+  - `Option[T]`
   - `DataFrame[T]`
-  - `Model[T]`
-  - `Plot[B]` (plot artifact)
+  - `LazyFrame[T]`
+  - `List[T]`
+  - `Model[T]` — `T` is a structural row type describing the model's **input schema** (columns and types the model expects). The compiler validates that `predict(model, df)` is called with a `DataFrame[T]` that matches. Example: `Model[{age: f64, education: String}]`.
+  - `Formula[R, P]` — formula type where `R` is the response column type and `P` is the predictors row type; inferred from `y ~ x + z` expressions against the enclosing `DataFrame[T]`.
+  - `Plot[B]` (plot artifact, `B` is the backend tag: `Plotters | PlotlyPy | GGPlot2 | Matplotlib`)
 
 ### 6.4 Dataframe typing and schemas (MUST)
 - `DataFrame[T]` is exact column names/types (Option A)
@@ -219,13 +223,18 @@ Within verb arguments, bare identifiers resolve to dataframe columns based on `D
 - Error type: `Result[T, E]` — `E` is a user-defined `enum` or the standard `rpp::Error`
 - `?` propagation operator: unwraps `Ok(v)` or early-returns `Err(e)` from the enclosing function
 - Standard `rpp::Error` enum covers:
-  - `SchemaError { expected: String, got: String }`
-  - `TypeError { message: String }`
-  - `ParseError { message: String }`
-  - `PythonError { traceback: String }`
-  - `RError { message: String }`
-  - `IoError { path: String, message: String }`
+  - `SchemaError { expected: String, got: String }` — column name/type mismatch
+  - `TypeError { message: String }` — type-level incompatibility
+  - `ParseError { message: String }` — parse failure in source data or code
+  - `NullError { column: String, row: u64 }` — unexpected null/NA in a non-nullable column
+  - `ValidationError { message: String }` — assertion or constraint violated (see `assert_()`)
+  - `ArityError { fn_name: String, expected: u32, got: u32 }` — wrong number of arguments
+  - `PythonError { traceback: String }` — exception from Python subprocess
+  - `RError { message: String }` — error from R subprocess
+  - `IoError { path: String, message: String }` — filesystem or network IO failure
+  - `ModelError { message: String }` — PMML/ONNX scoring failure or schema mismatch
 - User-defined error enums are first-class and pattern-matchable via `match`
+- `is_error(v) -> bool` and `error_message(e) -> String` are built-in free functions in `rpp::core`
 
 ### 6.11 Collections (MUST)
 - `List[T]`: homogeneous variable-length collection
@@ -254,29 +263,42 @@ Within verb arguments, bare identifiers resolve to dataframe columns based on `D
 ### 6.14 `intent {}` blocks (MUST)
 - `intent {}` is a first-class expression: structured metadata embedded in analysis code.
 - Purpose: make implicit assumptions explicit for reproducibility, human readers, and LLM collaboration (inspired by T lang's `intent` blocks, adapted for RPP's static-typed context).
-- All fields are optional; values are arbitrary RPP expressions (strings, lists, records).
+- **Canonical field set** (all optional; unknown fields are preserved but not specially rendered by tooling):
+  | Field | Type | Description |
+  |---|---|---|
+  | `description` | `String` | What this analysis does |
+  | `goal` | `String` | Business or scientific goal |
+  | `data_source` | `String` | Origin of input data with date/version |
+  | `required_columns` | `List[String]` | Columns the analysis depends on |
+  | `assumptions` | `List[String]` | Explicit analytical assumptions |
+  | `constraints` | `List[String]` | Business/domain constraints |
+  | `validation` | `List[String]` | Data quality rules applied |
+  | `preprocessing` | `List[String]` | Transformations applied before analysis |
+  | `outputs` | `List[String]` | Expected output artifacts |
+  | `author` | `String` | Team or individual responsible |
+  | `version` | `String` | Analysis version identifier |
+  | `created` | `String` | Creation date (ISO-8601) |
+  | `llm_assistant` | `String` | LLM used to generate/assist code (audit trail) |
   ```
   let analysis_intent = intent {
     description: "Customer churn model for Q4 2024",
-    goal: "Segment customers into churn-risk tiers for marketing",
+    goal: "Segment customers into churn-risk tiers for targeted marketing",
     data_source: "customers.parquet from CRM export 2024-12-31",
     required_columns: ["customer_id", "total_spend", "purchase_count"],
     assumptions: [
       "Churn defined as no purchase in 90 days",
       "Test accounts excluded (account_type != 'test')"
     ],
-    constraints: [
-      "Minimum 50 customers per segment",
-      "total_spend > 0"
-    ],
+    constraints: ["total_spend > 0", "Minimum 50 customers per segment"],
     outputs: ["customer_segments.parquet"],
     author: "analytics-team",
     version: "1.0",
+    created: "2024-12-31",
   };
   ```
-- Fields accessible via `intent_get(analysis_intent, "description")` → `String`.
+- Fields accessible via `intent_get(analysis_intent, "description")` → `String`; `intent_fields(v)` → record of all fields.
 - `intent {}` values are captured in the compiled artifact and included in `explain_json()` output.
-- Kept in the DAG audit trail; changes to `intent` fields do not invalidate cached node hashes (they are metadata, not computation inputs).
+- **Placement**: `intent {}` must appear at file scope or as a standalone `let` binding — **not inside a `pipeline {}` node expression**. This ensures `intent` metadata is excluded from node IR hashes and does not invalidate caches when metadata changes.
 
 ### 6.15 Introspection: `explain()` and `inspect()` (MUST)
 - `explain(value) -> String` — human-readable summary of any value:
@@ -314,6 +336,12 @@ Node hash includes:
 - schema hash
 - `env.lock_hash` (global lock hash)
 
+Explicitly **excluded** from node hash (metadata only, must not invalidate cache):
+- `intent {}` block content (file-scoped metadata)
+- `explain_json()` output
+- Comments and whitespace
+- Build log entries
+
 ### 7.3 Pipeline compilation boundary and DAG provenance (MUST)
 - `pipeline {}` blocks compile to a DAG where:
   - pure transforms are cacheable
@@ -336,7 +364,23 @@ Node hash includes:
   - `pipeline_deps(p)` → `List[(String, String)]` of dependency edges
   - `pipeline_to_frame(p)` → `DataFrame` with one row per node (name, hash, status, runtime)
   - `pipeline_dot(p)` → Graphviz `.dot` string for external rendering
-- **Build log**: each `rpp run` with a `pipeline {}` writes `_pipeline/build_log_{timestamp}_{hash}.json`; enables time-travel inspection of prior runs.
+- **Node skipping**: a node can be marked `noop = true` to skip execution (output reused from last build):
+  ```
+  pipeline MyPipeline {
+    data   = source::parquet("data.parquet");
+    model  = r { lm(wage ~ age, data = data) } #[serialize(pmml), noop];
+    scored = predict(model, data);
+  }
+  ```
+- **Partial re-execution**: `pipeline_run(p, nodes = ["scored"])` — execute only the listed nodes and their required ancestors; skip nodes with valid cached outputs.
+- **Pipeline set operations** (DAG composition):
+  - `union(p1, p2)` → merge two pipelines; nodes in both retain `p1`'s version
+  - `difference(p1, p2)` → remove from `p1` all nodes that exist in `p2`
+  - `patch(p1, p2)` → overlay `p2` onto `p1`; nodes in `p2` replace matching nodes in `p1`, new nodes are added
+- **Pipeline validation**:
+  - `pipeline_validate(p) -> Result[Unit, List[String]]` — structural checks: cycle detection, missing serializers, broken deps; returns list of errors or `Ok(())`
+  - `pipeline_assert(p, |info| pred) -> Result[Unit, String]` — user-supplied predicate over `PipelineInfo`; hard error if false
+- **Build log and time-travel**: each `rpp run` writes `_pipeline/build_log_{timestamp}_{hash}.json`; `read_log(path)` reads a prior build's node outputs by name for comparison or audit.
 
 ### 7.4 Interop model (MUST for v1)
 - R/Python stages execute via subprocess.
@@ -369,34 +413,53 @@ Node hash includes:
 ### 7.7 Model interchange: PMML and ONNX (MUST)
 Inspired by T lang's model serialization registry. RPP standardizes two interchange formats for trained models at subprocess boundaries and `pipeline {}` nodes.
 
+#### Formula syntax
+- `y ~ x` is a first-class RPP expression for specifying model formulas (econometric convention):
+  - `wage ~ age + education` — additive formula
+  - `wage ~ age * education` — with interaction term
+  - `wage ~ age + I(age^2)` — with transformation
+- Formula type: `Formula[response: type, predictors: row_type]`; validated at compile time against the input `DataFrame[T]`.
+- Used as an argument to model-fitting functions: `lm(wage ~ age + education, data = df)`.
+- `lm()`, `glm()`, `anova()` accept `Formula[...]` directly in native RPP; R/Python interop nodes pass the formula as a string.
+
+#### Interop node syntax
+Interop nodes are pipeline-node expressions that delegate execution to a subprocess runtime:
+```
+r { <R code block> }       -- runs in R subprocess
+python { <Python block> }  -- runs in Python subprocess
+shell { <shell script> }   -- runs in shell subprocess
+```
+Serializer and noop attributes are applied as node attributes:
+```
+pipeline MyModel {
+  data   = source::parquet("train.parquet");
+  model  = r { lm(wage ~ age + education, data = data) } #[serialize(pmml)];
+  scored = predict(model, data);
+}
+```
+
 #### PMML (classical models)
 - Supported families: linear regression, logistic regression, decision trees, random forests, gradient boosting (XGBoost, LightGBM).
 - R export: `r2pmml` / `pmml` package; Python export: `sklearn2pmml`, `lightgbm-pmml`.
 - RPP evaluates PMML natively (Rust PMML evaluator) for scoring — no R/Python runtime needed at predict time.
-- Usage in pipeline node: annotate with `serialize::pmml`
-  ```
-  pipeline MyModel {
-    data   = source::parquet("train.parquet");
-    model  = r { lm(wage ~ age + education, data = data) } serialize::pmml;
-    scored = predict(model, data);   // native PMML evaluation in RPP
-  }
-  ```
 
 #### ONNX (ML models)
 - Supported via ONNX Runtime (Rust binding: `ort` crate).
 - Python export: `skl2onnx`, `torch.onnx`, `tf2onnx`; R export: `onnx` package.
-- Usage in pipeline node: annotate with `serialize::onnx`
+- RPP scores ONNX models natively — no Python runtime needed at predict time.
+- Example:
   ```
   pipeline PyModel {
     data  = source::parquet("features.parquet");
-    model = python { clf = LogisticRegression().fit(X, y); clf } serialize::onnx;
-    preds = predict(model, data);   // native ONNX Runtime inference
+    model = python { clf = LogisticRegression().fit(X, y); clf } #[serialize(onnx)];
+    preds = predict(model, data);
   }
   ```
 
-#### Serializer registry
-- Serializers are registered as `serialize::<name>` — extensible for future formats.
-- Built-in: `serialize::parquet`, `serialize::arrow`, `serialize::json`, `serialize::pmml`, `serialize::onnx`, `serialize::csv`.
+#### Serializer registry (node attribute syntax)
+- Serializers are specified as node attributes: `#[serialize(format)]` — Rust-consistent, unambiguous.
+- Built-in formats: `parquet`, `arrow`, `json`, `pmml`, `onnx`, `csv`.
+- Multiple attributes allowed: `#[serialize(pmml), noop]`.
 - Custom serializers can be registered in `rpp.toml` as packages.
 - Serializer annotation on a pipeline node determines how the artifact is written to `_pipeline/` and read back by dependent nodes.
 
@@ -606,39 +669,65 @@ default_format = "html"
 - `spec: PlotSpec`
 - `meta: PlotMeta` (provenance)
 
-#### PlotSpec (MVP)
-- `title/subtitle/caption` (optional)
-- `width/height` (optional)
-- `coord`: Cartesian only (MVP)
-- `layers: Vec<LayerSpec>` (future-proof)
-  - **v0.1 user API exposes one-layer `plot(...)` only**
-- `scales`: minimal axis labels + optional limits; optional log10
-- `theme`: `Default | Minimal | Classic`
+#### PlotSpec
+- `title/subtitle/caption` (optional `String`)
+- `width/height/dpi` (optional numeric)
+- `coord`: `Cartesian | Polar | Flipped` — flipped swaps x/y axes (e.g. horizontal bar)
+- `layers: Vec<LayerSpec>` — multiple layers composited in order; user API exposes `plot(...)` for single layer and `plot_layers([...])` for multi-layer
+- `scales`: per-axis scale spec (see AxisSpec)
+- `facet`: optional `FacetSpec` — small-multiple panels
+- `theme`: `Default | Minimal | Classic | Dark` — visual theme applied across all layers
 
 #### LayerSpec
-- `mark`: `Scatter | Line | Bar | Histogram | Boxplot`
+- `mark`: `Scatter | Line | Bar | Histogram | Boxplot | Ribbon | HLine | VLine | Text`
 - `mapping`:
   - `x: ColumnRef`
   - `y: Option<ColumnRef>`
-  - `color/group/size`: optional ColumnRef
-- `stat`: `Identity` (default) or `Bin{bins}` for histogram
-- `position`: `Identity | Stack | Dodge` (bar; Dodge optional)
-- `style`: alpha/point_size/stroke_width/palette (minimal)
+  - `color: Option<ColumnRef>`
+  - `group: Option<ColumnRef>`
+  - `size: Option<ColumnRef>`
+  - `label: Option<ColumnRef>` — for `Text` mark
+  - `ymin/ymax: Option<ColumnRef>` — for `Ribbon` (confidence bands)
+- `stat`: `Identity | Bin { bins: u32 } | Smooth { method: "lm" | "loess" } | Count`
+- `position`: `Identity | Stack | Dodge | Fill` (for `Bar`/`Histogram`)
+- `style`:
+  - `alpha: f64` (0.0–1.0)
+  - `point_size: f64`
+  - `stroke_width: f64`
+  - `palette: String` (named palette or hex list)
+  - `fill: Option<String>` (static fill color)
+  - `linetype: Solid | Dashed | Dotted`
+
+#### AxisSpec
+- `label: Option<String>` — axis title
+- `limits: Option<(f64, f64)>` — clamp range
+- `scale: Linear | Log10 | Sqrt` — axis transformation
+- `breaks: Option<List<f64>>` — explicit tick positions
+- `labels: Option<List<String>>` — custom tick labels
+
+#### FacetSpec
+- `row: Option<ColumnRef>` — facet rows by this categorical column
+- `col: Option<ColumnRef>` — facet columns by this categorical column
+- `scales: Fixed | FreeX | FreeY | Free` — whether axes are shared across panels
 
 #### ColumnRef
 - `name: String`
 - `dtype: DType` (captured from `DataFrame[T]`)
-- optional role hints later
 
-#### DType (MVP)
-- `Bool | I32 | I64 | U64 | F64 | String | Date | DateTime`
+#### DType
+- `Bool | I32 | I64 | U64 | F64 | String | Date | DateTime | Factor`
 
 ### 10.4 Typing and validation rules (MUST)
 - Column existence resolved from `DataFrame[T]` at compile time.
 - Mark constraints enforced:
-  - scatter/line: `y` numeric; `x` orderable
-  - histogram: `x` numeric; no `y`
-  - boxplot: `x` categorical; `y` numeric (warn if otherwise)
+  - `Scatter/Line`: `y` numeric; `x` orderable
+  - `Bar/Histogram`: `x` categorical or numeric; `y` numeric or count
+  - `Boxplot`: `x` categorical; `y` numeric (error if otherwise)
+  - `Ribbon`: `ymin`/`ymax` required; `y` optional
+  - `Text`: `label` required; `x` and `y` required
+  - `HLine`/`VLine`: intercept value required (passed as `y` or `x`)
+- `FacetSpec` columns must be categorical (`String | Factor | Bool`); error otherwise.
+- `AxisSpec.scale = Log10` on a column with non-positive values: compile-time warning, runtime error.
 - Runtime validates schema hash matches at render time; mismatch errors include schema diff.
 
 ### 10.5 Rendering sinks (MUST)
@@ -746,6 +835,7 @@ type            = basic_type | ident | row_type | tuple_type
                 | "LazyFrame"   "[" type "]"
                 | "List"        "[" type "]"
                 | "Model"       "[" type "]"
+                | "Formula"     "[" type "," type "]"
                 | "Plot"        "[" type "]"
                 | "Result"      "[" type "," type "]"
                 | "Option"      "[" type "]" ;
@@ -781,9 +871,22 @@ unary_expr      = [ "!" | "-" ] primary_expr ;
 
 primary_expr    = literal | ident | path | "(" expr ")"
                 | block | if_expr | match_expr | closure_expr | list_expr | tuple_expr
-                | intent_expr ;
+                | intent_expr | interop_expr | formula_expr ;
 
 intent_expr     = "intent" "{" { ident ":" expr "," } "}" ;
+
+interop_expr    = runtime block { node_attr } ;
+runtime         = "r" | "python" | "shell" ;
+node_attr       = "#" "[" node_attr_list "]" ;
+node_attr_list  = node_attr_item { "," node_attr_item } ;
+node_attr_item  = "serialize" "(" ident ")"
+                | "noop" ;
+
+formula_expr    = expr "~" formula_rhs ;
+formula_rhs     = formula_term { "+" formula_term } ;
+formula_term    = formula_factor [ "*" formula_factor ]
+                | "I" "(" expr ")" ;
+formula_factor  = ident | number | "." ;
 
 if_expr         = "if" [ "(" ] expr [ ")" ] block [ "else" ( block | if_expr ) ] ;
 
@@ -887,22 +990,37 @@ default_format = "html"
 - No `impl` blocks — all operations are free functions.
 - All bindings are immutable; no in-place mutation.
 - Module system: `pub` visibility, `lib.rpp` entry point, `use rpp::io::csv` paths resolve.
-- `intent {}` blocks parse, evaluate to inspectable values; `intent_get(v, "field")` returns field value.
+- `intent {}` blocks parse, evaluate to inspectable values; canonical fields recognized by LSP hover and `explain_json`.
+- `intent_get(v, "field")` returns field value; `intent_fields(v)` returns all fields as a record.
+- `intent {}` restricted to file scope / standalone `let` bindings; compiler rejects intent inside pipeline node expressions.
 - `explain(value)` returns human-readable summary for DataFrame, LazyFrame, Pipeline, Model.
 - `explain_json(value)` returns JSON-serializable representation.
+- Formula syntax `y ~ x + z * w` parses and type-checks against the enclosing `DataFrame[T]`.
+- `Model[T]` input schema validated at `predict()` call sites — mismatched schema is a compile error.
+- `r { }`, `python { }`, `shell { }` interop expressions parse and compile to subprocess nodes.
+- `#[serialize(pmml)]`, `#[serialize(onnx)]`, `#[noop]` attributes parse and apply to pipeline nodes.
+- `NullError`, `ValidationError`, `ArityError`, `ModelError` variants exist in `rpp::Error` and are pattern-matchable.
+- `is_error(v)` and `error_message(e)` work on any `Result` value.
 
 ### Runtime + reproducibility
 - Parquet+metadata caching works deterministically.
-- Node hashes include `env.lock_hash`.
+- Node hashes include `env.lock_hash`; `intent {}`, comments, and whitespace are excluded from hashes.
 - `pipeline {}` DAG compilation works and respects caching/IO tracking.
 - Pipeline DAG emits `_pipeline/dag.json` and a timestamped build log.
 - `upstream_of`, `downstream_of`, `subgraph`, `swap`, `prune`, `pipeline_dot` work on `Pipeline` values.
+- `pipeline_run(p, nodes=[...])` executes only listed nodes and required ancestors.
+- `noop` attribute on a node skips execution and reuses last cached output.
+- `union`, `difference`, `patch` set operations work on `Pipeline` values.
+- `pipeline_validate(p)` returns errors for cycles, missing serializers, and broken deps.
+- `pipeline_assert(p, pred)` enforces user predicates over pipeline structure.
+- `read_log(path)` reads prior build artifacts by node name for audit and comparison.
 - `source::csv/parquet/json/duckdb` read data with schema validation on annotated bindings.
 - `sink::csv/parquet/json` write data correctly.
 - Schema mismatch at source: hard error with schema diff.
-- PMML serializer: RPP evaluates classical models (lm, glm, trees, forests, boosted) natively.
-- ONNX serializer: RPP scores ONNX models via `ort` (ONNX Runtime Rust binding).
-- Serializer registry is extensible; `serialize::pmml`, `serialize::onnx`, `serialize::parquet` built-in.
+- PMML: RPP evaluates classical models (lm, glm, trees, forests, boosted) natively; no R/Python needed at score time.
+- ONNX: RPP scores ONNX models via `ort`; no Python needed at score time.
+- Serializer annotations use `#[serialize(format)]` attribute syntax; `noop` attribute supported.
+- Formula syntax `y ~ x + z` parses, type-checks against `DataFrame[T]`, and passes to model functions.
 
 ### Interop
 - Python/R subprocess stages exchange Parquet+metadata.
@@ -923,10 +1041,17 @@ default_format = "html"
 - Typst workflows can include deterministic artifacts.
 
 ### Plotting
-- PlotIR is produced by `plot(...)`.
+- PlotIR is produced by `plot(...)` (single layer) and `plot_layers([...])` (multi-layer).
+- All marks supported: `Scatter`, `Line`, `Bar`, `Histogram`, `Boxplot`, `Ribbon`, `HLine`, `VLine`, `Text`.
+- `FacetSpec` produces small-multiple panels; row/col columns validated as categorical at compile time.
+- `AxisSpec` controls label, limits, scale transformation (`Linear | Log10 | Sqrt`), breaks, and labels.
+- `Coord` supports `Cartesian`, `Polar`, and `Flipped`.
+- Themes: `Default`, `Minimal`, `Classic`, `Dark`.
 - `sink::image` defaults to plotters static backend.
 - `sink::html` defaults to plotly (Python) backend.
 - Backends selectable per plot.
+- Column existence and mark constraints validated at compile time against `DataFrame[T]`.
+- Schema hash validated at render time; mismatch is a runtime error with diff.
 
 ---
 
